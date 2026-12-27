@@ -16,9 +16,10 @@
   - 剩餘 ≤10：暗橙／柔和橙
   - 剩餘 ≥11：暗綠或柔和藍
   - 支援 6 種低飽和溫和配色一鍵切換並記憶偏好。
-- **Android Auto 車機版支援（v1.2）**：
-  - 採用 Android for Cars App Library（`androidx.car.app`）POI 地圖列表模板，支援車機地圖標記、附近／常用即時切換與一鍵啟動車機 Google Maps 導航。
-  - 側載安裝需於手機 Android Auto 開發人員設定勾選「未知的來源」。
+- **Android Auto 車機版支援（v1.3 免上架側載版）**：
+  - 採用 `MediaBrowserServiceCompat` 純瀏覽清單介面搭配動態紅／橘／綠車位數字圖示（`ParkingBadgeProvider`），支援「附近空位」、「常用車位」、「重新整理」與單站詳細資訊（費率、地址、營業時間、加入／移出常用）。
+  - 全程純瀏覽、不搶音訊焦點、不進入播放狀態，瀏覽車位時背景音樂播放器（自製播放器／YouTube Music）完全不會中斷。
+  - 側載安裝後，請於手機 Android Auto 開發人員設定勾選「未知的來源」即可於實車車機顯示。
 
 ## 建置方式
 

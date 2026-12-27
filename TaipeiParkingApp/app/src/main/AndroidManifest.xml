@@ -4,7 +4,6 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="androidx.car.app.MAP_TEMPLATES" />
 
     <application
         android:allowBackup="true"
@@ -19,18 +18,22 @@
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
 
-        <meta-data
-            android:name="androidx.car.app.minCarApiLevel"
-            android:value="1" />
-
+        <!--
+            Android Auto sideload-friendly MediaBrowserService (purely browsable, never interrupts music).
+            Note: Car App Library POI classes remain in car/ for future Google Play Console distribution.
+        -->
         <service
-            android:name=".car.ParkingCarAppService"
+            android:name=".car.ParkingMediaBrowserService"
             android:exported="true">
             <intent-filter>
-                <action android:name="androidx.car.app.CarAppService" />
-                <category android:name="androidx.car.app.category.POI" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <provider
+            android:name=".car.ParkingBadgeProvider"
+            android:authorities="com.taipeiparking.app.carbadge"
+            android:exported="true" />
 
         <activity
             android:name=".MainActivity"
