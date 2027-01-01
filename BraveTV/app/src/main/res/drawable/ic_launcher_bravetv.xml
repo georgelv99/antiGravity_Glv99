@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep dark rounded background -->
+    <path
+        android:fillColor="#161925"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Outer orange shield -->
+    <path
+        android:fillColor="#FB542B"
+        android:pathData="M54,14 L84,26 L78,66 L54,92 L30,66 L24,26 Z" />
+
+    <!-- Inner darker shield accent -->
+    <path
+        android:fillColor="#E03E1A"
+        android:pathData="M54,14 L84,26 L78,66 L54,92 Z" />
+
+    <!-- White TV screen outline inside shield -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,36 L72,36 C74.2,36 76,37.8 76,40 L76,60 C76,62.2 74.2,64 72,64 L36,64 C33.8,64 32,62.2 32,60 L32,40 C32,37.8 33.8,36 36,36 Z M37,41 L37,59 L71,59 L71,41 Z" />
+
+    <!-- Cursor pointer inside TV -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,44 L61,51 L54.5,53 L52,58 Z" />
+
+    <!-- TV stand -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45,67 L63,67 L65,71 L43,71 Z" />
+</vector>

@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Dark slate cinema background -->
+    <path
+        android:fillColor="#131622"
+        android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Subtle orange diagonal glow -->
+    <path
+        android:fillColor="#22FB542B"
+        android:pathData="M0,0 L165,0 L125,180 L0,180 Z" />
+
+    <!-- Shield emblem on left -->
+    <path
+        android:fillColor="#FB542B"
+        android:pathData="M78,34 L120,50 L112,110 L78,146 L44,110 L36,50 Z" />
+    <path
+        android:fillColor="#DC3D18"
+        android:pathData="M78,34 L120,50 L112,110 L78,146 Z" />
+
+    <!-- TV screen inside shield -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56,66 L100,66 C102.5,66 104,68 104,70 L104,98 C104,100 102.5,102 100,102 L56,102 C53.5,102 52,100 52,98 L52,70 C52,68 53.5,66 56,66 Z M58,72 L58,96 L98,96 L98,72 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M72,76 L88,84 L80,87 L77,94 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M67,106 L89,106 L91,111 L65,111 Z" />
+
+    <!-- Bold stylized "BRAVE" bars + TV pill badge on right -->
+    <!-- Stylized B -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M148,58 h18 c6,0 10,3.5 10,9 c0,3.5 -2,6 -5,7.5 c4,1.2 6.5,4.2 6.5,8.5 c0,6 -4.5,10 -11.5,10 h-18 z M156,65 v8 h8 c2.5,0 4,-1.5 4,-4 c0,-2.5 -1.5,-4 -4,-4 z M156,79 v8 h9 c3,0 4.5,-1.5 4.5,-4 c0,-2.5 -1.5,-4 -4.5,-4 z" />
+    <!-- Stylized R -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M184,58 h17 c6.5,0 11,4 11,10.5 c0,4.8 -2.5,8.2 -6.8,9.6 L213,93 h-9 l-6.8,-13.5 h-5.2 V93 h-8 z M192,65 v8 h8 c2.8,0 4.5,-1.5 4.5,-4 c0,-2.5 -1.7,-4 -4.5,-4 z" />
+    <!-- Stylized A -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M227,58 h9 l13,35 h-8.5 l-2.5,-7.5 h-13 l-2.5,7.5 h-8.5 z M231.5,67 l-4.2,12 h8.4 z" />
+    <!-- Stylized V -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M250,58 h8.5 l7.5,24 l7.5,-24 h8.5 l-12,35 h-8 z" />
+
+    <!-- Orange "TV" badge pill -->
+    <path
+        android:fillColor="#FB542B"
+        android:pathData="M148,105 h68 c6,0 11,5 11,11 v4 c0,6 -5,11 -11,11 h-68 c-6,0 -11,-5 -11,-11 v-4 c0,-6 5,-11 11,-11 z" />
+    <!-- T V letters inside pill -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M160,111 h18 v4 h-6.5 v11 h-5 v-11 h-6.5 z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M184,111 h5.2 l4.8,10.5 l4.8,-10.5 h5.2 l-7.5,15 h-5 z" />
+</vector>

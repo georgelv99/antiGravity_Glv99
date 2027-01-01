@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Brave TV</string>
+    <string name="accessibility_service_label">Brave TV 遙控游標服務</string>
+    <string name="accessibility_service_description">僅在開啟 Brave 瀏覽器時啟用 TV 遙控器虛擬游標、自動邊緣捲動與快捷控制列，讓 Google TV 遙控器輕鬆操作網頁，不干擾其他電視應用程式。</string>
+</resources>
