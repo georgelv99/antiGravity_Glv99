@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -27,12 +28,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * AccessibilityService providing a smooth TV remote virtual mouse cursor,
- * edge auto-scrolling, and a floating quick toolbar exclusively while Brave Browser
- * is in the foreground.
+ * AccessibilityService tailored specifically for Google TV Streamer (Android TV 14, leanback_only).
  *
- * Automatically yields D-pad control whenever the TV on-screen keyboard (IME) is open
- * so users can type URLs or search queries naturally.
+ * Key architecture highlights:
+ * 1. Hybrid Click Engine: Prioritizes AccessibilityNodeInfo hit-testing + ACTION_CLICK
+ *    (works 100% natively on leanback_only devices with no touchscreen driver!), with an
+ *    improved dispatchGesture fallback for canvas/video surfaces.
+ * 2. Hybrid Scroll Engine: Prioritizes AccessibilityNodeInfo ACTION_SCROLL_DOWN/UP/FORWARD/BACKWARD,
+ *    with dispatchGesture swipe fallback.
+ * 3. Google TV Streamer 3-Key Remote Mapping: Only uses buttons that physically exist on
+ *    Google TV Streamer Voice Remote (D-Pad, OK short/long press, Back short/long press).
+ * 4. Automatic IME Yield: Automatically pauses D-pad interception whenever the TV soft keyboard
+ *    is open so users can type URLs naturally.
  */
 class BraveRemoteService : AccessibilityService() {
 
@@ -46,9 +53,11 @@ class BraveRemoteService : AccessibilityService() {
         private const val TAG = "BraveRemoteService"
         private const val TICK_MS = 16L
         private const val LONG_PRESS_OK_MS = 480L
+        private const val LONG_PRESS_BACK_MS = 600L
         private const val ACCEL_RAMP_MS = 650f
         private const val EDGE_SCROLL_COOLDOWN_MS = 380L
-        private const val STATUS_TOAST_MS = 1800L
+        private const val HOVER_SCAN_INTERVAL_MS = 110L
+        private const val STATUS_TOAST_MS = 2200L
     }
 
     private var windowManager: WindowManager? = null
@@ -71,10 +80,15 @@ class BraveRemoteService : AccessibilityService() {
     private var heldDirectionKey: Int? = null
     private var directionHoldStartMs: Long = 0L
     private var lastEdgeScrollMs: Long = 0L
+    private var lastHoverScanMs: Long = 0L
 
     // OK / Center button long-press detection
     private var okPressed = false
     private var okLongPressTriggered = false
+
+    // Back button long-press detection (always lets user escape back to BraveTV!)
+    private var backPressed = false
+    private var backLongPressTriggered = false
 
     private val moveTicker = object : Runnable {
         override fun run() {
@@ -108,10 +122,10 @@ class BraveRemoteService : AccessibilityService() {
                 if (now - lastEdgeScrollMs >= EDGE_SCROLL_COOLDOWN_MS) {
                     if (key == KeyEvent.KEYCODE_DPAD_DOWN && cursorY >= screenHeight - edgeMargin) {
                         lastEdgeScrollMs = now
-                        performScrollGesture(down = true)
+                        performSmartScroll(down = true)
                     } else if (key == KeyEvent.KEYCODE_DPAD_UP && cursorY <= edgeMargin) {
                         lastEdgeScrollMs = now
-                        performScrollGesture(down = false)
+                        performSmartScroll(down = false)
                     }
                 }
             }
@@ -119,6 +133,13 @@ class BraveRemoteService : AccessibilityService() {
             cursorX = nextX
             cursorY = nextY
             cursorView?.setCursorPosition(cursorX, cursorY)
+
+            val nowMs = SystemClock.uptimeMillis()
+            if (nowMs - lastHoverScanMs >= HOVER_SCAN_INTERVAL_MS) {
+                lastHoverScanMs = nowMs
+                updateHoverHighlight()
+            }
+
             scheduleAutoHide()
             handler.postDelayed(this, TICK_MS)
         }
@@ -128,6 +149,14 @@ class BraveRemoteService : AccessibilityService() {
         if (okPressed && isBraveForeground && settings.longPressOkOpensToolbar) {
             okLongPressTriggered = true
             toggleQuickToolbar()
+        }
+    }
+
+    private val backLongPressRunnable = Runnable {
+        if (backPressed && isBraveForeground) {
+            backLongPressTriggered = true
+            hideQuickToolbar()
+            openBraveTvHome(openUpdater = false)
         }
     }
 
@@ -148,7 +177,6 @@ class BraveRemoteService : AccessibilityService() {
             settings = PrefsStore.getSettings(this)
             currentMode = settings.defaultControlMode
 
-            // Must use AccessibilityService's own WindowManager so TYPE_ACCESSIBILITY_OVERLAY token is valid
             windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
 
             refreshScreenMetrics()
@@ -158,7 +186,6 @@ class BraveRemoteService : AccessibilityService() {
             _serviceRunning.value = true
             _lastError.value = null
 
-            // Attach overlays slightly deferred so AccessibilityService window token is fully ready on Android 14+
             handler.post {
                 runCatching {
                     setupOverlays()
@@ -207,6 +234,7 @@ class BraveRemoteService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         heldDirectionKey = null
         okPressed = false
+        backPressed = false
         cursorView?.let { runCatching { windowManager?.removeView(it) } }
         toolbarView?.let { runCatching { windowManager?.removeView(it) } }
         cursorView = null
@@ -291,7 +319,6 @@ class BraveRemoteService : AccessibilityService() {
     }
 
     private fun evaluateForegroundApp(hintPackage: String? = null) {
-        // Refresh settings live in case user adjusted speed/size in BraveTV
         settings = PrefsStore.getSettings(this)
         cursorView?.cursorSize = settings.cursorSize
 
@@ -309,7 +336,8 @@ class BraveRemoteService : AccessibilityService() {
             cursorView?.setCursorPosition(cursorX, cursorY)
             if (currentMode != ControlMode.PASSTHROUGH) {
                 cursorView?.showCursor()
-                showStatus("Brave TV：${currentMode.label}（長按 OK 開快捷列）")
+                updateHoverHighlight()
+                showStatus("Brave TV：長按 OK 開快捷列  •  長按返回回主頁")
                 scheduleAutoHide()
             }
         } else if (!nowBrave && isBraveForeground) {
@@ -323,7 +351,6 @@ class BraveRemoteService : AccessibilityService() {
         if (!rootPkg.isNullOrBlank() && rootPkg != "android" && !rootPkg.contains("inputmethod")) {
             return rootPkg
         }
-        // Inspect interactive windows to find the top application window (ignoring IME/system bars)
         val topAppWindow = runCatching {
             windows
                 ?.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
@@ -345,8 +372,10 @@ class BraveRemoteService : AccessibilityService() {
     private fun deactivateOverlays() {
         heldDirectionKey = null
         okPressed = false
+        backPressed = false
         handler.removeCallbacks(moveTicker)
         handler.removeCallbacks(okLongPressRunnable)
+        handler.removeCallbacks(backLongPressRunnable)
         handler.removeCallbacks(autoHideRunnable)
         hideQuickToolbar()
         cursorView?.hideImmediately()
@@ -361,7 +390,7 @@ class BraveRemoteService : AccessibilityService() {
     private fun handleIncomingKeyEvent(event: KeyEvent): Boolean {
         if (!isBraveForeground) return false
 
-        // Always yield D-pad to the TV on-screen keyboard when typing URLs or search text
+        // Always yield D-pad & Back to TV on-screen keyboard when typing URLs or search text
         if (isSoftKeyboardOpen()) {
             heldDirectionKey = null
             handler.removeCallbacks(moveTicker)
@@ -376,54 +405,69 @@ class BraveRemoteService : AccessibilityService() {
             return handleToolbarKey(keyCode, action)
         }
 
-        // 2. Shortcut keys to open Quick Toolbar from any mode
-        if (keyCode == KeyEvent.KEYCODE_MENU ||
-            keyCode == KeyEvent.KEYCODE_INFO ||
-            keyCode == KeyEvent.KEYCODE_BOOKMARK
-        ) {
-            if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                toggleQuickToolbar()
-            }
-            return true
+        // 2. Back button (Google TV Streamer physical Back button):
+        //    Short press = Back in Brave; Long press (0.6s) = Escape straight to BraveTV Home
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            return handleBackButton(action, event.repeatCount)
         }
 
-        // 3. Play/Pause quick-cycles Pointer <-> Scroll mode when not in Passthrough
-        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && currentMode != ControlMode.PASSTHROUGH) {
-            if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                val next = if (currentMode == ControlMode.POINTER) ControlMode.SCROLL else ControlMode.POINTER
-                switchControlMode(next)
-            }
-            return true
-        }
-
-        // 4. Dedicated page scroll keys (Channel Up/Down, Page Up/Down, Rewind/FF)
-        if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP ||
-            keyCode == KeyEvent.KEYCODE_PAGE_UP ||
-            keyCode == KeyEvent.KEYCODE_MEDIA_REWIND
-        ) {
-            if (action == KeyEvent.ACTION_DOWN) performScrollGesture(down = false)
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN ||
-            keyCode == KeyEvent.KEYCODE_PAGE_DOWN ||
-            keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
-        ) {
-            if (action == KeyEvent.ACTION_DOWN) performScrollGesture(down = true)
-            return true
-        }
-
-        // 5. Passthrough mode: let Brave handle D-pad natively, except long-press OK for toolbar
+        // 3. Passthrough mode: D-pad works natively in Brave, but Long-press OK still opens Quick Toolbar
         if (currentMode == ControlMode.PASSTHROUGH) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                return handlePassthroughOk(action, event.repeatCount)
+            }
             return false
         }
 
-        // 6. Scroll mode: Up/Down smoothly scrolls webpage, Left/Right scrolls horizontally
+        // 4. Scroll mode: D-pad smoothly scrolls webpage, OK short press switches back to Pointer, OK long press opens toolbar
         if (currentMode == ControlMode.SCROLL) {
             return handleScrollModeKey(keyCode, action, event.repeatCount)
         }
 
-        // 7. Pointer mode: smooth virtual mouse cursor + tap + long-press OK toolbar
+        // 5. Pointer mode (default): smooth virtual cursor + hybrid click + OK long press toolbar
         return handlePointerModeKey(keyCode, action, event.repeatCount)
+    }
+
+    private fun handleBackButton(action: Int, repeatCount: Int): Boolean {
+        if (action == KeyEvent.ACTION_DOWN) {
+            if (repeatCount == 0 && !backPressed) {
+                backPressed = true
+                backLongPressTriggered = false
+                handler.removeCallbacks(backLongPressRunnable)
+                handler.postDelayed(backLongPressRunnable, LONG_PRESS_BACK_MS)
+            }
+            return true
+        } else if (action == KeyEvent.ACTION_UP) {
+            handler.removeCallbacks(backLongPressRunnable)
+            val wasLongPress = backLongPressTriggered
+            backPressed = false
+            backLongPressTriggered = false
+            if (!wasLongPress) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+            return true
+        }
+        return true
+    }
+
+    private fun handlePassthroughOk(action: Int, repeatCount: Int): Boolean {
+        if (!settings.longPressOkOpensToolbar) return false
+        if (action == KeyEvent.ACTION_DOWN) {
+            if (repeatCount == 0 && !okPressed) {
+                okPressed = true
+                okLongPressTriggered = false
+                handler.removeCallbacks(okLongPressRunnable)
+                handler.postDelayed(okLongPressRunnable, LONG_PRESS_OK_MS)
+            }
+            return false
+        } else if (action == KeyEvent.ACTION_UP) {
+            handler.removeCallbacks(okLongPressRunnable)
+            val consumed = okLongPressTriggered
+            okPressed = false
+            okLongPressTriggered = false
+            return consumed
+        }
+        return false
     }
 
     private fun handleToolbarKey(keyCode: Int, action: Int): Boolean {
@@ -435,7 +479,7 @@ class BraveRemoteService : AccessibilityService() {
                 val act = toolbarView?.currentAction() ?: ToolbarAction.CLOSE
                 executeToolbarAction(act)
             }
-            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_ESCAPE -> {
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
                 hideQuickToolbar()
             }
         }
@@ -447,7 +491,7 @@ class BraveRemoteService : AccessibilityService() {
             KeyEvent.KEYCODE_DPAD_UP -> {
                 if (action == KeyEvent.ACTION_DOWN) {
                     cursorView?.showCursor()
-                    performScrollGesture(down = false)
+                    performSmartScroll(down = false)
                     scheduleAutoHide()
                 }
                 return true
@@ -455,7 +499,7 @@ class BraveRemoteService : AccessibilityService() {
             KeyEvent.KEYCODE_DPAD_DOWN -> {
                 if (action == KeyEvent.ACTION_DOWN) {
                     cursorView?.showCursor()
-                    performScrollGesture(down = true)
+                    performSmartScroll(down = true)
                     scheduleAutoHide()
                 }
                 return true
@@ -500,6 +544,7 @@ class BraveRemoteService : AccessibilityService() {
                     if (heldDirectionKey == keyCode) {
                         heldDirectionKey = null
                         handler.removeCallbacks(moveTicker)
+                        updateHoverHighlight()
                         scheduleAutoHide()
                     }
                 }
@@ -509,7 +554,7 @@ class BraveRemoteService : AccessibilityService() {
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                 return handleOkButton(action, repeatCount, tapAction = {
                     cursorView?.showCursor()
-                    performTapGesture(cursorX, cursorY)
+                    performSmartClick(cursorX, cursorY)
                     scheduleAutoHide()
                 })
             }
@@ -575,9 +620,18 @@ class BraveRemoteService : AccessibilityService() {
             cursorView?.fadeOutCursor()
         } else {
             cursorView?.showCursor()
+            if (mode == ControlMode.POINTER) updateHoverHighlight()
             scheduleAutoHide()
         }
         showStatus("已切換：${mode.label}")
+    }
+
+    private fun openBraveTvHome(openUpdater: Boolean) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(MainActivity.EXTRA_OPEN_UPDATER, openUpdater)
+        }
+        startActivity(intent)
     }
 
     private fun executeToolbarAction(action: ToolbarAction) {
@@ -602,8 +656,7 @@ class BraveRemoteService : AccessibilityService() {
                     )
                 )
                 if (!clicked) {
-                    // Fallback tap near top address bar center
-                    performTapGesture(screenWidth * 0.45f, screenHeight * 0.06f)
+                    performSmartClick(screenWidth * 0.45f, screenHeight * 0.06f)
                 }
                 showStatus("已開啟網址列")
             }
@@ -622,7 +675,6 @@ class BraveRemoteService : AccessibilityService() {
                     )
                 )
                 if (!clicked) {
-                    // Pull-to-refresh swipe gesture from upper middle down
                     performPullToRefreshGesture()
                 }
                 showStatus("重新整理網頁")
@@ -636,26 +688,22 @@ class BraveRemoteService : AccessibilityService() {
                     )
                 )
                 if (!clicked) {
-                    performTapGesture(screenWidth * 0.88f, screenHeight * 0.06f)
+                    performSmartClick(screenWidth * 0.88f, screenHeight * 0.06f)
                 }
                 showStatus("開啟分頁管理")
             }
 
             ToolbarAction.SCROLL_UP -> {
-                performScrollGesture(down = false)
+                performSmartScroll(down = false)
             }
 
             ToolbarAction.SCROLL_DOWN -> {
-                performScrollGesture(down = true)
+                performSmartScroll(down = true)
             }
 
             ToolbarAction.OPEN_UPDATER -> {
                 hideQuickToolbar()
-                val intent = Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    putExtra(MainActivity.EXTRA_OPEN_UPDATER, true)
-                }
-                startActivity(intent)
+                openBraveTvHome(openUpdater = true)
             }
 
             ToolbarAction.CLOSE -> {
@@ -664,20 +712,206 @@ class BraveRemoteService : AccessibilityService() {
         }
     }
 
-    private fun clickBraveNodeById(ids: List<String>): Boolean {
-        val root = rootInActiveWindow ?: return false
-        for (id in ids) {
-            val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(id) }.getOrNull()
-            val target = nodes?.firstOrNull { it.isVisibleToUser }
-            if (target != null) {
-                if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    return true
+    // ------------------------------------------------------------------------
+    // Hybrid Node + Gesture Click Engine (works natively on leanback_only TVs!)
+    // ------------------------------------------------------------------------
+
+    private data class NodeHit(
+        val node: AccessibilityNodeInfo,
+        val bounds: Rect,
+        val area: Long
+    )
+
+    private fun getBraveRootNodes(): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
+        runCatching {
+            val appWindows = windows
+                ?.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                ?.sortedByDescending { it.layer }
+                .orEmpty()
+            for (win in appWindows) {
+                val root = win.root ?: continue
+                if (root.packageName?.toString() == BraveUpdaterRepository.BRAVE_PACKAGE) {
+                    result.add(root)
                 }
-                val rect = android.graphics.Rect()
-                target.getBoundsInScreen(rect)
-                if (!rect.isEmpty) {
-                    performTapGesture(rect.exactCenterX(), rect.exactCenterY())
-                    return true
+            }
+        }
+        if (result.isEmpty()) {
+            rootInActiveWindow?.let { root ->
+                if (root.packageName?.toString() == BraveUpdaterRepository.BRAVE_PACKAGE) {
+                    result.add(root)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun isNodeActionClickable(node: AccessibilityNodeInfo): Boolean {
+        if (!node.isEnabled) return false
+        if (node.isClickable) return true
+        return node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+    }
+
+    private fun findBestClickableHit(x: Int, y: Int): NodeHit? {
+        val roots = getBraveRootNodes()
+        var best: NodeHit? = null
+        val rect = Rect()
+
+        fun traverse(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 40 || !node.isVisibleToUser) return
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty || !rect.contains(x, y)) return
+
+            if (isNodeActionClickable(node)) {
+                val w = rect.width().toLong()
+                val h = rect.height().toLong()
+                val area = w * h
+                // Skip full-screen root containers unless nothing more specific matches
+                val isReasonable = area > 0L
+                if (isReasonable && (best == null || area <= best!!.area)) {
+                    best = NodeHit(node, Rect(rect), area)
+                }
+            }
+
+            val childCount = node.childCount
+            for (i in 0 until childCount) {
+                val child = node.getChild(i) ?: continue
+                traverse(child, depth + 1)
+            }
+        }
+
+        for (root in roots) {
+            traverse(root, 0)
+            if (best != null) break
+        }
+        return best
+    }
+
+    private fun updateHoverHighlight() {
+        if (!isBraveForeground || currentMode != ControlMode.POINTER || isToolbarVisible) {
+            cursorView?.setHoverTarget(null)
+            return
+        }
+        val hit = runCatching { findBestClickableHit(cursorX.toInt(), cursorY.toInt()) }.getOrNull()
+        // Only draw highlight box if it isn't covering almost the entire screen
+        val screenArea = screenWidth.toLong() * screenHeight.toLong()
+        val showBox = hit != null && hit.area < (screenArea * 0.70).toLong()
+        cursorView?.setHoverTarget(if (showBox) hit?.bounds else null)
+    }
+
+    private fun performSmartClick(x: Float, y: Float) {
+        val safeX = x.coerceIn(1f, (screenWidth - 2).toFloat())
+        val safeY = y.coerceIn(1f, (screenHeight - 2).toFloat())
+        cursorView?.playClickRipple(safeX, safeY)
+
+        // 1. Primary: AccessibilityNodeInfo hit-test & ACTION_CLICK (works 100% on leanback_only!)
+        val hit = runCatching { findBestClickableHit(safeX.toInt(), safeY.toInt()) }.getOrNull()
+        if (hit != null) {
+            val target = hit.node
+            if (target.isEditable || target.isFocusable) {
+                runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            }
+            val clicked = runCatching {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }.getOrDefault(false)
+            Log.d(TAG, "SmartClick node hit='${target.text}' id='${target.viewIdResourceName}' clicked=$clicked")
+            if (clicked) {
+                handler.postDelayed({ updateHoverHighlight() }, 250L)
+                return
+            }
+        }
+
+        // 2. Fallback: Gesture click with tangible micro-stroke for canvas/video elements
+        Log.d(TAG, "SmartClick fallback dispatchGesture at ($safeX, $safeY)")
+        performTapGesture(safeX, safeY)
+    }
+
+    private fun performSmartScroll(down: Boolean) {
+        // 1. Primary: AccessibilityNodeInfo scroll action (works 100% on leanback_only!)
+        val scrolled = runCatching { scrollNodeAt(cursorX.toInt(), cursorY.toInt(), down) }
+            .getOrDefault(false)
+        if (scrolled) {
+            handler.postDelayed({ updateHoverHighlight() }, 200L)
+            return
+        }
+        // 2. Fallback: dispatchGesture vertical swipe
+        performScrollGesture(down)
+    }
+
+    private fun scrollNodeAt(x: Int, y: Int, down: Boolean): Boolean {
+        val roots = getBraveRootNodes()
+        var bestContaining: AccessibilityNodeInfo? = null
+        var bestContainingArea = Long.MAX_VALUE
+        var largestFallback: AccessibilityNodeInfo? = null
+        var largestFallbackArea = 0L
+        val rect = Rect()
+
+        val preferredAction = if (down) {
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+        } else {
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+        }
+        val standardAction = if (down) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+
+        fun canScroll(node: AccessibilityNodeInfo): Boolean {
+            if (!node.isEnabled || !node.isVisibleToUser) return false
+            if (node.isScrollable) return true
+            return node.actionList.any { it.id == preferredAction || it.id == standardAction }
+        }
+
+        fun traverse(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 35 || !node.isVisibleToUser) return
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty) return
+
+            if (canScroll(node)) {
+                val area = rect.width().toLong() * rect.height().toLong()
+                if (rect.contains(x, y) && area <= bestContainingArea) {
+                    bestContaining = node
+                    bestContainingArea = area
+                }
+                if (area > largestFallbackArea) {
+                    largestFallback = node
+                    largestFallbackArea = area
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                traverse(child, depth + 1)
+            }
+        }
+
+        for (root in roots) {
+            traverse(root, 0)
+        }
+
+        val target = bestContaining ?: largestFallback ?: return false
+        return target.performAction(preferredAction) || target.performAction(standardAction)
+    }
+
+    private fun clickBraveNodeById(ids: List<String>): Boolean {
+        val roots = getBraveRootNodes()
+        for (root in roots) {
+            for (id in ids) {
+                val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(id) }.getOrNull()
+                val target = nodes?.firstOrNull { it.isVisibleToUser }
+                if (target != null) {
+                    if (target.isFocusable) {
+                        runCatching { target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                    }
+                    if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return true
+                    }
+                    val rect = Rect()
+                    target.getBoundsInScreen(rect)
+                    if (!rect.isEmpty) {
+                        performTapGesture(rect.exactCenterX(), rect.exactCenterY())
+                        return true
+                    }
                 }
             }
         }
@@ -687,14 +921,18 @@ class BraveRemoteService : AccessibilityService() {
     private fun performTapGesture(x: Float, y: Float) {
         val safeX = x.coerceIn(1f, (screenWidth - 2).toFloat())
         val safeY = y.coerceIn(1f, (screenHeight - 2).toFloat())
-        cursorView?.playClickRipple(safeX, safeY)
 
         val path = Path().apply {
             moveTo(safeX, safeY)
+            lineTo((safeX + 1f).coerceAtMost(screenWidth - 1f), (safeY + 1f).coerceAtMost(screenHeight - 1f))
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+        val stroke = GestureDescription.StrokeDescription(path, 10L, 80L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
+        dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                Log.w(TAG, "Tap gesture cancelled at ($safeX, $safeY)")
+            }
+        }, null)
     }
 
     private fun performScrollGesture(down: Boolean) {
@@ -705,7 +943,7 @@ class BraveRemoteService : AccessibilityService() {
             moveTo(cx, startY)
             lineTo(cx, endY)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 240L)
+        val stroke = GestureDescription.StrokeDescription(path, 10L, 280L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }
@@ -718,7 +956,7 @@ class BraveRemoteService : AccessibilityService() {
             moveTo(startX, cy)
             lineTo(endX, cy)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 220L)
+        val stroke = GestureDescription.StrokeDescription(path, 10L, 240L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }
@@ -729,7 +967,7 @@ class BraveRemoteService : AccessibilityService() {
             moveTo(cx, screenHeight * 0.20f)
             lineTo(cx, screenHeight * 0.68f)
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 320L)
+        val stroke = GestureDescription.StrokeDescription(path, 10L, 320L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }

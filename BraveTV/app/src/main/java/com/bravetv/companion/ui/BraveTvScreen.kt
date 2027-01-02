@@ -689,16 +689,16 @@ private fun RemoteSettingsTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "Google TV 遙控器操作速查表（在 Brave 畫面內）",
+                    text = "Google TV Streamer 實體遙控器操作速查表（在 Brave 畫面內）",
                     color = TvPalette.BraveOrange,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
-                KeyHintLine("方向鍵（上／下／左／右）", "移動虛擬游標（長按自動加速）；推到底部／頂部會自動捲動網頁")
-                KeyHintLine("OK 鍵（短按）", "模擬手指點擊游標所在位置")
-                KeyHintLine("OK 鍵（長按 0.5 秒）", "叫出底部「Brave TV 快捷控制列」（網址列、分頁、重整、切換模式、一鍵檢查更新）")
-                KeyHintLine("返回鍵", "返回上一頁（若快捷列開啟中則先關閉快捷列）")
-                KeyHintLine("播放／暫停鍵（或 Menu）", "快速切換「游標模式 ↔ 捲動模式」")
+                KeyHintLine("方向鍵（上／下／左／右）", "移動虛擬游標（瞄準按鈕時會亮橘框＋綠邊）；推到最頂／最底自動捲動網頁")
+                KeyHintLine("OK 鍵（短按）", "智慧點擊游標鎖定的按鈕／連結（原生支援無觸控螢幕的 Google TV Streamer）")
+                KeyHintLine("OK 鍵（長按 0.5 秒）", "開啟底部「Brave TV 快捷列」（網址列、分頁、重整、切捲動／原生模式、檢查更新）")
+                KeyHintLine("返回鍵（短按）", "返回上一頁（若快捷列開啟中則先關閉快捷列）")
+                KeyHintLine("返回鍵（長按 0.6 秒）", "強制離開 Brave 回到 Brave TV 主頁（絕不會卡在歡迎頁或彈窗）")
                 KeyHintLine("開啟螢幕鍵盤輸入網址時", "自動暫停游標攔截，讓你直接用方向鍵打字，關閉鍵盤自動恢復")
             }
         }

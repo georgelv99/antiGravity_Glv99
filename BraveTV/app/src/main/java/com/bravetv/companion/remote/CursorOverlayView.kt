@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.view.View
 import android.view.animation.DecelerateInterpolator
@@ -14,9 +15,10 @@ import com.bravetv.companion.data.CursorSize
 
 /**
  * Full-screen transparent overlay view that renders:
- * 1. Crisp virtual mouse pointer (Pointer Mode) or scroll badge (Scroll Mode)
- * 2. Click ripple feedback animation
- * 3. Transient status banner at top-center (e.g. mode switches)
+ * 1. Subtle target highlight box around clickable UI elements under the cursor
+ * 2. Crisp virtual mouse pointer (Pointer Mode) or scroll badge (Scroll Mode)
+ * 3. Click ripple feedback animation
+ * 4. Transient status banner at top-center
  */
 class CursorOverlayView(context: Context) : View(context) {
 
@@ -26,12 +28,24 @@ class CursorOverlayView(context: Context) : View(context) {
     var cursorSize: CursorSize = CursorSize.MEDIUM
 
     private var cursorVisible: Boolean = false
+    private var hoverTargetRect: RectF? = null
     private var rippleProgress: Float = 1f
     private var rippleX: Float = 0f
     private var rippleY: Float = 0f
     private var statusMessage: String? = null
 
     private val density = resources.displayMetrics.density
+
+    private val hoverFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(38, 251, 84, 43)
+        style = Paint.Style.FILL
+    }
+
+    private val hoverStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 251, 84, 43)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f * density
+    }
 
     private val arrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -46,6 +60,14 @@ class CursorOverlayView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
 
+    private val arrowLockedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#2ECC71")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * density
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(110, 0, 0, 0)
         style = Paint.Style.FILL
@@ -56,6 +78,11 @@ class CursorOverlayView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
 
+    private val lockedHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(80, 46, 204, 113)
+        style = Paint.Style.FILL
+    }
+
     private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FB542B")
         style = Paint.Style.STROKE
@@ -63,7 +90,7 @@ class CursorOverlayView(context: Context) : View(context) {
     }
 
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 20, 24, 38)
+        color = Color.argb(225, 20, 24, 38)
         style = Paint.Style.FILL
     }
 
@@ -97,6 +124,14 @@ class CursorOverlayView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun setHoverTarget(bounds: Rect?) {
+        val next = bounds?.let { RectF(it) }
+        if (hoverTargetRect != next) {
+            hoverTargetRect = next
+            invalidate()
+        }
+    }
+
     fun showCursor() {
         cursorVisible = true
         animate().cancel()
@@ -107,6 +142,7 @@ class CursorOverlayView(context: Context) : View(context) {
 
     fun fadeOutCursor() {
         cursorVisible = false
+        hoverTargetRect = null
         animate().cancel()
         animate()
             .alpha(0f)
@@ -121,6 +157,7 @@ class CursorOverlayView(context: Context) : View(context) {
 
     fun hideImmediately() {
         cursorVisible = false
+        hoverTargetRect = null
         statusMessage = null
         animate().cancel()
         alpha = 0f
@@ -157,6 +194,15 @@ class CursorOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
+        // 0. Subtle highlight box around clickable button/link under cursor
+        if (cursorVisible && controlMode == ControlMode.POINTER) {
+            hoverTargetRect?.let { rect ->
+                val corner = 10f * density
+                canvas.drawRoundRect(rect, corner, corner, hoverFillPaint)
+                canvas.drawRoundRect(rect, corner, corner, hoverStrokePaint)
+            }
+        }
+
         // 1. Click ripple effect
         if (rippleProgress < 1f) {
             val maxR = (cursorSize.radiusDp * 2.4f) * density
@@ -182,10 +228,15 @@ class CursorOverlayView(context: Context) : View(context) {
 
     private fun drawPointerCursor(canvas: Canvas) {
         val scale = (cursorSize.radiusDp / 14f) * density
-        // Subtle glow under cursor tip
-        canvas.drawCircle(cursorX + 4f * scale, cursorY + 6f * scale, 11f * scale, haloPaint)
+        val isLockedOnClickable = hoverTargetRect != null
 
-        // Build crisp arrow pointer with tip at (cursorX, cursorY)
+        canvas.drawCircle(
+            cursorX + 4f * scale,
+            cursorY + 6f * scale,
+            (if (isLockedOnClickable) 13f else 11f) * scale,
+            if (isLockedOnClickable) lockedHaloPaint else haloPaint
+        )
+
         pointerPath.reset()
         pointerPath.moveTo(cursorX, cursorY)
         pointerPath.lineTo(cursorX, cursorY + 24f * scale)
@@ -196,18 +247,20 @@ class CursorOverlayView(context: Context) : View(context) {
         pointerPath.lineTo(cursorX + 18.5f * scale, cursorY + 16.5f * scale)
         pointerPath.close()
 
-        // Drop shadow
         canvas.save()
         canvas.translate(2f * density, 2.5f * density)
         canvas.drawPath(pointerPath, shadowPaint)
         canvas.restore()
 
         canvas.drawPath(pointerPath, arrowFillPaint)
-        canvas.drawPath(pointerPath, arrowStrokePaint)
+        canvas.drawPath(
+            pointerPath,
+            if (isLockedOnClickable) arrowLockedStrokePaint else arrowStrokePaint
+        )
     }
 
     private fun drawScrollIndicator(canvas: Canvas) {
-        val w = 124f * density
+        val w = 128f * density
         val h = 42f * density
         val cx = (width - w / 2f - 28f * density).coerceAtLeast(w / 2f)
         val cy = (height / 2f).coerceAtLeast(h)
