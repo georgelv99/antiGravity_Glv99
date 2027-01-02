@@ -26,20 +26,21 @@ import com.bravetv.companion.updater.BraveUpdaterRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.abs
 
 /**
  * AccessibilityService tailored specifically for Google TV Streamer (Android TV 14, leanback_only).
  *
  * Key architecture highlights:
- * 1. Hybrid Click Engine: Prioritizes AccessibilityNodeInfo hit-testing + ACTION_CLICK
- *    (works 100% natively on leanback_only devices with no touchscreen driver!), with an
- *    improved dispatchGesture fallback for canvas/video surfaces.
- * 2. Hybrid Scroll Engine: Prioritizes AccessibilityNodeInfo ACTION_SCROLL_DOWN/UP/FORWARD/BACKWARD,
- *    with dispatchGesture swipe fallback.
- * 3. Google TV Streamer 3-Key Remote Mapping: Only uses buttons that physically exist on
- *    Google TV Streamer Voice Remote (D-Pad, OK short/long press, Back short/long press).
- * 4. Automatic IME Yield: Automatically pauses D-pad interception whenever the TV soft keyboard
- *    is open so users can type URLs naturally.
+ * 1. Full Chromium WebView AX Tree support (via typeAllMask + flagIncludeNotImportantViews)
+ *    so YouTube Home/Shorts/Search and all web DOM buttons/links are directly clickable via ACTION_CLICK.
+ * 2. Non-pruning DOM traversal: never skips children when CSS fixed/sticky parent bounds are empty.
+ * 3. Two full-featured TV modes:
+ *    - POINTER: Free 60 FPS cursor + live orange target lock-on + OK clicks + edge auto-scroll.
+ *    - SCROLL (跳格捲動模式): D-pad snaps directly between clickable buttons/videos/tabs,
+ *      auto-scrolls at edges, and OK directly clicks the highlighted element!
+ * 4. Google TV Streamer 3-Key Remote Mapping: Only uses real buttons on the Google TV Streamer remote
+ *    (D-Pad, OK short/long press, Back short/long press).
  */
 class BraveRemoteService : AccessibilityService() {
 
@@ -56,8 +57,9 @@ class BraveRemoteService : AccessibilityService() {
         private const val LONG_PRESS_BACK_MS = 600L
         private const val ACCEL_RAMP_MS = 650f
         private const val EDGE_SCROLL_COOLDOWN_MS = 380L
-        private const val HOVER_SCAN_INTERVAL_MS = 110L
+        private const val HOVER_SCAN_INTERVAL_MS = 120L
         private const val STATUS_TOAST_MS = 2200L
+        private const val MAX_TRAVERSE_NODES = 750
     }
 
     private var windowManager: WindowManager? = null
@@ -81,6 +83,9 @@ class BraveRemoteService : AccessibilityService() {
     private var directionHoldStartMs: Long = 0L
     private var lastEdgeScrollMs: Long = 0L
     private var lastHoverScanMs: Long = 0L
+
+    // Currently focused element rect in Focus-Jump (SCROLL) mode
+    private var focusedBounds: Rect? = null
 
     // OK / Center button long-press detection
     private var okPressed = false
@@ -205,10 +210,24 @@ class BraveRemoteService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         runCatching {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-                event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-            ) {
-                evaluateForegroundApp(event.packageName?.toString())
+            when (event.eventType) {
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                    evaluateForegroundApp(event.packageName?.toString())
+                }
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                    if (isBraveForeground && !isToolbarVisible && heldDirectionKey == null) {
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastHoverScanMs >= 350L) {
+                            lastHoverScanMs = now
+                            if (currentMode == ControlMode.POINTER) {
+                                updateHoverHighlight()
+                            } else if (currentMode == ControlMode.SCROLL && focusedBounds == null) {
+                                snapFocusToNearestClickable()
+                            }
+                        }
+                    }
+                }
             }
         }.onFailure { err ->
             Log.w(TAG, "onAccessibilityEvent error", err)
@@ -235,6 +254,7 @@ class BraveRemoteService : AccessibilityService() {
         heldDirectionKey = null
         okPressed = false
         backPressed = false
+        focusedBounds = null
         cursorView?.let { runCatching { windowManager?.removeView(it) } }
         toolbarView?.let { runCatching { windowManager?.removeView(it) } }
         cursorView = null
@@ -327,6 +347,7 @@ class BraveRemoteService : AccessibilityService() {
 
         if (nowBrave && !isBraveForeground) {
             isBraveForeground = true
+            focusedBounds = null
             refreshScreenMetrics()
             cursorX = cursorX.coerceIn(0f, (screenWidth - 1).toFloat())
             cursorY = cursorY.coerceIn(0f, (screenHeight - 1).toFloat())
@@ -336,10 +357,17 @@ class BraveRemoteService : AccessibilityService() {
             cursorView?.setCursorPosition(cursorX, cursorY)
             if (currentMode != ControlMode.PASSTHROUGH) {
                 cursorView?.showCursor()
-                updateHoverHighlight()
-                showStatus("Brave TV：長按 OK 開快捷列  •  長按返回回主頁")
+                if (currentMode == ControlMode.SCROLL) {
+                    snapFocusToNearestClickable()
+                } else {
+                    updateHoverHighlight()
+                }
+                showStatus("Brave TV：${currentMode.label}  •  長按 OK 開快捷列")
                 scheduleAutoHide()
             }
+            // Log clickable node count for diagnostics
+            val count = runCatching { collectClickableHits().size }.getOrDefault(-1)
+            Log.d(TAG, "Brave entered foreground. Clickable nodes visible=$count")
         } else if (!nowBrave && isBraveForeground) {
             isBraveForeground = false
             deactivateOverlays()
@@ -373,6 +401,7 @@ class BraveRemoteService : AccessibilityService() {
         heldDirectionKey = null
         okPressed = false
         backPressed = false
+        focusedBounds = null
         handler.removeCallbacks(moveTicker)
         handler.removeCallbacks(okLongPressRunnable)
         handler.removeCallbacks(backLongPressRunnable)
@@ -419,9 +448,10 @@ class BraveRemoteService : AccessibilityService() {
             return false
         }
 
-        // 4. Scroll mode: D-pad smoothly scrolls webpage, OK short press switches back to Pointer, OK long press opens toolbar
+        // 4. Focus-Jump + Scroll mode: D-pad jumps between clickable buttons/videos/tabs & auto-scrolls;
+        //    Short-press OK clicks the highlighted element!
         if (currentMode == ControlMode.SCROLL) {
-            return handleScrollModeKey(keyCode, action, event.repeatCount)
+            return handleFocusJumpModeKey(keyCode, action, event.repeatCount)
         }
 
         // 5. Pointer mode (default): smooth virtual cursor + hybrid click + OK long press toolbar
@@ -486,39 +516,30 @@ class BraveRemoteService : AccessibilityService() {
         return true
     }
 
-    private fun handleScrollModeKey(keyCode: Int, action: Int, repeatCount: Int): Boolean {
+    private fun handleFocusJumpModeKey(keyCode: Int, action: Int, repeatCount: Int): Boolean {
         when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP -> {
-                if (action == KeyEvent.ACTION_DOWN) {
-                    cursorView?.showCursor()
-                    performSmartScroll(down = false)
-                    scheduleAutoHide()
-                }
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                if (action == KeyEvent.ACTION_DOWN) {
-                    cursorView?.showCursor()
-                    performSmartScroll(down = true)
-                    scheduleAutoHide()
-                }
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                if (action == KeyEvent.ACTION_DOWN) {
-                    performHorizontalSwipe(swipeLeft = false)
-                }
-                return true
-            }
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 if (action == KeyEvent.ACTION_DOWN) {
-                    performHorizontalSwipe(swipeLeft = true)
+                    cursorView?.showCursor()
+                    moveFocusInDirection(keyCode)
+                    scheduleAutoHide()
                 }
                 return true
             }
+
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                 return handleOkButton(action, repeatCount, tapAction = {
-                    switchControlMode(ControlMode.POINTER)
+                    cursorView?.showCursor()
+                    val targetRect = focusedBounds
+                    if (targetRect != null) {
+                        performSmartClick(targetRect.exactCenterX(), targetRect.exactCenterY())
+                    } else {
+                        performSmartClick(cursorX, cursorY)
+                    }
+                    scheduleAutoHide()
                 })
             }
         }
@@ -617,10 +638,17 @@ class BraveRemoteService : AccessibilityService() {
         cursorView?.controlMode = mode
         toolbarView?.setMode(mode)
         if (mode == ControlMode.PASSTHROUGH) {
+            focusedBounds = null
+            cursorView?.setHoverTarget(null)
             cursorView?.fadeOutCursor()
-        } else {
+        } else if (mode == ControlMode.SCROLL) {
             cursorView?.showCursor()
-            if (mode == ControlMode.POINTER) updateHoverHighlight()
+            snapFocusToNearestClickable()
+            scheduleAutoHide()
+        } else {
+            focusedBounds = null
+            cursorView?.showCursor()
+            updateHoverHighlight()
             scheduleAutoHide()
         }
         showStatus("已切換：${mode.label}")
@@ -656,7 +684,7 @@ class BraveRemoteService : AccessibilityService() {
                     )
                 )
                 if (!clicked) {
-                    performSmartClick(screenWidth * 0.45f, screenHeight * 0.06f)
+                    performSmartClick(screenWidth * 0.45f, screenHeight * 0.05f)
                 }
                 showStatus("已開啟網址列")
             }
@@ -688,7 +716,7 @@ class BraveRemoteService : AccessibilityService() {
                     )
                 )
                 if (!clicked) {
-                    performSmartClick(screenWidth * 0.88f, screenHeight * 0.06f)
+                    performSmartClick(screenWidth * 0.88f, screenHeight * 0.05f)
                 }
                 showStatus("開啟分頁管理")
             }
@@ -713,7 +741,7 @@ class BraveRemoteService : AccessibilityService() {
     }
 
     // ------------------------------------------------------------------------
-    // Hybrid Node + Gesture Click Engine (works natively on leanback_only TVs!)
+    // Full Chromium WebView + Native Click & Spatial Focus Navigation Engine
     // ------------------------------------------------------------------------
 
     private data class NodeHit(
@@ -748,33 +776,49 @@ class BraveRemoteService : AccessibilityService() {
 
     private fun isNodeActionClickable(node: AccessibilityNodeInfo): Boolean {
         if (!node.isEnabled) return false
-        if (node.isClickable) return true
+        if (node.isClickable || node.isEditable) return true
         return node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
     }
 
-    private fun findBestClickableHit(x: Int, y: Int): NodeHit? {
+    /**
+     * Collects visible interactive nodes across Brave's native UI and Chromium's WebView DOM.
+     * Deliberately does NOT prune subtrees when an intermediate container's bounds are empty
+     * (CSS fixed/sticky/overflow containers often report 0-height parent bounds while children
+     * have valid on-screen bounds).
+     */
+    private fun collectClickableHits(): List<NodeHit> {
         val roots = getBraveRootNodes()
-        var best: NodeHit? = null
+        val hits = mutableListOf<NodeHit>()
+        val seenRects = HashSet<String>()
+        val screenArea = screenWidth.toLong() * screenHeight.toLong()
+        val maxArea = (screenArea * 0.72).toLong()
         val rect = Rect()
+        var visited = 0
 
         fun traverse(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 40 || !node.isVisibleToUser) return
-            node.getBoundsInScreen(rect)
-            if (rect.isEmpty || !rect.contains(x, y)) return
+            if (depth > 48 || visited >= MAX_TRAVERSE_NODES) return
+            visited++
 
-            if (isNodeActionClickable(node)) {
-                val w = rect.width().toLong()
-                val h = rect.height().toLong()
-                val area = w * h
-                // Skip full-screen root containers unless nothing more specific matches
-                val isReasonable = area > 0L
-                if (isReasonable && (best == null || area <= best!!.area)) {
-                    best = NodeHit(node, Rect(rect), area)
+            if (node.isVisibleToUser && isNodeActionClickable(node)) {
+                node.getBoundsInScreen(rect)
+                val w = rect.width()
+                val h = rect.height()
+                if (w >= 8 && h >= 8 && rect.right > 0 && rect.bottom > 0 &&
+                    rect.left < screenWidth && rect.top < screenHeight
+                ) {
+                    val area = w.toLong() * h.toLong()
+                    if (area in 64L..maxArea) {
+                        val key = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
+                        if (seenRects.add(key)) {
+                            hits.add(NodeHit(node, Rect(rect), area))
+                        }
+                    }
                 }
             }
 
             val childCount = node.childCount
             for (i in 0 until childCount) {
+                if (visited >= MAX_TRAVERSE_NODES) break
                 val child = node.getChild(i) ?: continue
                 traverse(child, depth + 1)
             }
@@ -782,9 +826,113 @@ class BraveRemoteService : AccessibilityService() {
 
         for (root in roots) {
             traverse(root, 0)
-            if (best != null) break
+        }
+        return hits
+    }
+
+    private fun findBestClickableHit(x: Int, y: Int): NodeHit? {
+        val hits = collectClickableHits()
+        var best: NodeHit? = null
+        for (hit in hits) {
+            if (hit.bounds.contains(x, y)) {
+                if (best == null || hit.area <= best.area) {
+                    best = hit
+                }
+            }
         }
         return best
+    }
+
+    private fun snapFocusToNearestClickable() {
+        val hits = runCatching { collectClickableHits() }.getOrDefault(emptyList())
+        if (hits.isEmpty()) {
+            focusedBounds = null
+            cursorView?.setHoverTarget(null)
+            return
+        }
+        val cx = cursorX
+        val cy = cursorY
+        val nearest = hits.minByOrNull { h ->
+            val dx = h.bounds.exactCenterX() - cx
+            val dy = h.bounds.exactCenterY() - cy
+            dx * dx + dy * dy
+        } ?: return
+        applyFocusedTarget(nearest.bounds)
+    }
+
+    private fun applyFocusedTarget(bounds: Rect) {
+        focusedBounds = Rect(bounds)
+        cursorX = bounds.exactCenterX().coerceIn(0f, (screenWidth - 1).toFloat())
+        cursorY = bounds.exactCenterY().coerceIn(0f, (screenHeight - 1).toFloat())
+        cursorView?.setCursorPosition(cursorX, cursorY)
+        cursorView?.setHoverTarget(bounds)
+    }
+
+    private fun moveFocusInDirection(keyCode: Int) {
+        val hits = runCatching { collectClickableHits() }.getOrDefault(emptyList())
+        if (hits.isEmpty()) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) performSmartScroll(down = true)
+            else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) performSmartScroll(down = false)
+            return
+        }
+
+        val currentRect = focusedBounds
+        if (currentRect == null) {
+            snapFocusToNearestClickable()
+            return
+        }
+
+        val curX = currentRect.exactCenterX()
+        val curY = currentRect.exactCenterY()
+
+        var bestCandidate: NodeHit? = null
+        var bestScore = Float.MAX_VALUE
+
+        for (hit in hits) {
+            if (hit.bounds == currentRect) continue
+            val tx = hit.bounds.exactCenterX()
+            val ty = hit.bounds.exactCenterY()
+            val dx = tx - curX
+            val dy = ty - curY
+
+            val inDirection = when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> dy < -8f
+                KeyEvent.KEYCODE_DPAD_DOWN -> dy > 8f
+                KeyEvent.KEYCODE_DPAD_LEFT -> dx < -8f
+                KeyEvent.KEYCODE_DPAD_RIGHT -> dx > 8f
+                else -> false
+            }
+            if (!inDirection) continue
+
+            val primary = when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> abs(dy)
+                else -> abs(dx)
+            }
+            val secondary = when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> abs(dx)
+                else -> abs(dy)
+            }
+
+            // Favor aligned elements along the movement axis
+            val score = primary + secondary * 2.4f
+            if (score < bestScore) {
+                bestScore = score
+                bestCandidate = hit
+            }
+        }
+
+        if (bestCandidate != null) {
+            applyFocusedTarget(bestCandidate.bounds)
+        } else {
+            // Reached end of visible elements -> auto-scroll the webpage and re-snap!
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                performSmartScroll(down = true)
+                handler.postDelayed({ snapFocusToNearestClickable() }, 300L)
+            } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                performSmartScroll(down = false)
+                handler.postDelayed({ snapFocusToNearestClickable() }, 300L)
+            }
+        }
     }
 
     private fun updateHoverHighlight() {
@@ -793,10 +941,7 @@ class BraveRemoteService : AccessibilityService() {
             return
         }
         val hit = runCatching { findBestClickableHit(cursorX.toInt(), cursorY.toInt()) }.getOrNull()
-        // Only draw highlight box if it isn't covering almost the entire screen
-        val screenArea = screenWidth.toLong() * screenHeight.toLong()
-        val showBox = hit != null && hit.area < (screenArea * 0.70).toLong()
-        cursorView?.setHoverTarget(if (showBox) hit?.bounds else null)
+        cursorView?.setHoverTarget(hit?.bounds)
     }
 
     private fun performSmartClick(x: Float, y: Float) {
@@ -814,27 +959,33 @@ class BraveRemoteService : AccessibilityService() {
             val clicked = runCatching {
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }.getOrDefault(false)
-            Log.d(TAG, "SmartClick node hit='${target.text}' id='${target.viewIdResourceName}' clicked=$clicked")
+            Log.d(
+                TAG,
+                "SmartClick hit text='${target.text}' desc='${target.contentDescription}' id='${target.viewIdResourceName}' bounds=${hit.bounds} clicked=$clicked"
+            )
             if (clicked) {
-                handler.postDelayed({ updateHoverHighlight() }, 250L)
+                handler.postDelayed({
+                    if (currentMode == ControlMode.POINTER) updateHoverHighlight()
+                    else if (currentMode == ControlMode.SCROLL) snapFocusToNearestClickable()
+                }, 280L)
                 return
             }
         }
 
-        // 2. Fallback: Gesture click with tangible micro-stroke for canvas/video elements
+        // 2. Fallback: Gesture click for canvas/video areas without accessibility nodes
         Log.d(TAG, "SmartClick fallback dispatchGesture at ($safeX, $safeY)")
         performTapGesture(safeX, safeY)
     }
 
     private fun performSmartScroll(down: Boolean) {
-        // 1. Primary: AccessibilityNodeInfo scroll action (works 100% on leanback_only!)
         val scrolled = runCatching { scrollNodeAt(cursorX.toInt(), cursorY.toInt(), down) }
             .getOrDefault(false)
         if (scrolled) {
-            handler.postDelayed({ updateHoverHighlight() }, 200L)
+            handler.postDelayed({
+                if (currentMode == ControlMode.POINTER) updateHoverHighlight()
+            }, 220L)
             return
         }
-        // 2. Fallback: dispatchGesture vertical swipe
         performScrollGesture(down)
     }
 
@@ -845,6 +996,7 @@ class BraveRemoteService : AccessibilityService() {
         var largestFallback: AccessibilityNodeInfo? = null
         var largestFallbackArea = 0L
         val rect = Rect()
+        var visited = 0
 
         val preferredAction = if (down) {
             AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
@@ -864,22 +1016,24 @@ class BraveRemoteService : AccessibilityService() {
         }
 
         fun traverse(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 35 || !node.isVisibleToUser) return
-            node.getBoundsInScreen(rect)
-            if (rect.isEmpty) return
-
+            if (depth > 40 || visited >= MAX_TRAVERSE_NODES) return
+            visited++
             if (canScroll(node)) {
-                val area = rect.width().toLong() * rect.height().toLong()
-                if (rect.contains(x, y) && area <= bestContainingArea) {
-                    bestContaining = node
-                    bestContainingArea = area
-                }
-                if (area > largestFallbackArea) {
-                    largestFallback = node
-                    largestFallbackArea = area
+                node.getBoundsInScreen(rect)
+                if (!rect.isEmpty) {
+                    val area = rect.width().toLong() * rect.height().toLong()
+                    if (rect.contains(x, y) && area <= bestContainingArea) {
+                        bestContaining = node
+                        bestContainingArea = area
+                    }
+                    if (area > largestFallbackArea) {
+                        largestFallback = node
+                        largestFallbackArea = area
+                    }
                 }
             }
             for (i in 0 until node.childCount) {
+                if (visited >= MAX_TRAVERSE_NODES) break
                 val child = node.getChild(i) ?: continue
                 traverse(child, depth + 1)
             }
@@ -944,19 +1098,6 @@ class BraveRemoteService : AccessibilityService() {
             lineTo(cx, endY)
         }
         val stroke = GestureDescription.StrokeDescription(path, 10L, 280L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
-    }
-
-    private fun performHorizontalSwipe(swipeLeft: Boolean) {
-        val cy = screenHeight * 0.5f
-        val startX = if (swipeLeft) screenWidth * 0.7f else screenWidth * 0.3f
-        val endX = if (swipeLeft) screenWidth * 0.3f else screenWidth * 0.7f
-        val path = Path().apply {
-            moveTo(startX, cy)
-            lineTo(endX, cy)
-        }
-        val stroke = GestureDescription.StrokeDescription(path, 10L, 240L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         dispatchGesture(gesture, null, null)
     }

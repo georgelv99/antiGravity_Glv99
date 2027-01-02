@@ -103,7 +103,7 @@ class QuickToolbarOverlay(context: Context) : LinearLayout(context) {
         val modeIndex = actions.indexOf(ToolbarAction.TOGGLE_MODE)
         if (modeIndex >= 0 && modeIndex < titleViews.size) {
             titleViews[modeIndex].text = when (mode) {
-                ControlMode.POINTER -> "切捲動"
+                ControlMode.POINTER -> "切跳格"
                 ControlMode.SCROLL -> "切原生"
                 ControlMode.PASSTHROUGH -> "切游標"
             }

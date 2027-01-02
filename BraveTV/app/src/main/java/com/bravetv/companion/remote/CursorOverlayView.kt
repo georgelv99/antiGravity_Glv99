@@ -194,8 +194,8 @@ class CursorOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
-        // 0. Subtle highlight box around clickable button/link under cursor
-        if (cursorVisible && controlMode == ControlMode.POINTER) {
+        // 0. Subtle highlight box around clickable button/link in both Pointer & Focus-Jump modes
+        if (cursorVisible && (controlMode == ControlMode.POINTER || controlMode == ControlMode.SCROLL)) {
             hoverTargetRect?.let { rect ->
                 val corner = 10f * density
                 canvas.drawRoundRect(rect, corner, corner, hoverFillPaint)
@@ -260,15 +260,15 @@ class CursorOverlayView(context: Context) : View(context) {
     }
 
     private fun drawScrollIndicator(canvas: Canvas) {
-        val w = 128f * density
+        val w = 160f * density
         val h = 42f * density
         val cx = (width - w / 2f - 28f * density).coerceAtLeast(w / 2f)
-        val cy = (height / 2f).coerceAtLeast(h)
+        val cy = (48f * density).coerceAtLeast(h)
         statusRect.set(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
         canvas.drawRoundRect(statusRect, 21f * density, 21f * density, badgeBgPaint)
         canvas.drawRoundRect(statusRect, 21f * density, 21f * density, badgeBorderPaint)
         val textY = cy - (scrollBadgeTextPaint.descent() + scrollBadgeTextPaint.ascent()) / 2f
-        canvas.drawText("▲ 捲動模式 ▼", cx, textY, scrollBadgeTextPaint)
+        canvas.drawText("❖ 跳格模式 (OK點擊)", cx, textY, scrollBadgeTextPaint)
     }
 
     private fun drawTopStatusPill(canvas: Canvas, msg: String) {

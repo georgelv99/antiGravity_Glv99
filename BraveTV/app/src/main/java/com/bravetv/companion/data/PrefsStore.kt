@@ -22,7 +22,7 @@ enum class CursorSize(val label: String, val radiusDp: Float) {
 
 enum class ControlMode(val label: String) {
     POINTER("游標模式"),
-    SCROLL("捲動模式"),
+    SCROLL("跳格捲動模式"),
     PASSTHROUGH("原生模式")
 }
 
