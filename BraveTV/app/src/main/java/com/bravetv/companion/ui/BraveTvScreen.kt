@@ -799,11 +799,13 @@ private fun SetupWizardTab(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "1. 若在「無障礙設定」看到「受限設定／Restricted Setting」無法開啟：\n" +
-                        "   請按上方「開啟 App 資訊頁」→ 往下捲動點選「允許受限設定（Allow restricted settings）」，再回到無障礙設定即可順利啟用！\n" +
-                        "2. 若習慣用電腦 ADB 一步啟用，也可在電腦終端機執行：\n" +
-                        "   adb shell settings put secure enabled_accessibility_services com.bravetv.companion/com.bravetv.companion.remote.BraveRemoteService\n" +
-                        "   adb shell settings put secure accessibility_enabled 1",
+                    text = "1. 若點擊無障礙開關「立刻自動彈回關閉」，通常是 Android TV 14 針對側載 APK 的「受限設定」保護（部分 TV 系統會隱藏允許按鈕）：\n" +
+                        "   • 方法 A（先試試看）：按上方「開啟 App 資訊頁」→ 往下看是否有「允許受限設定」，有的話先允許再回無障礙開啟。\n" +
+                        "   • 方法 B（最穩！用 ADB 解除受限設定並直接啟用，可用電腦或手機 App「atvTools」執行）：\n" +
+                        "     adb shell appops set com.bravetv.companion ACCESS_RESTRICTED_SETTINGS allow\n" +
+                        "     adb shell settings put secure enabled_accessibility_services com.bravetv.companion/com.bravetv.companion.remote.BraveRemoteService\n" +
+                        "     adb shell settings put secure accessibility_enabled 1\n" +
+                        "   • 方法 C（Google TV Streamer 系統語系 Bug）：若開關仍閃退，可先暫時將系統語言切到 English (United States) 開啟無障礙後，再切回繁體中文。",
                     color = TvPalette.TextSecondary,
                     fontSize = 13.sp,
                     lineHeight = 20.sp

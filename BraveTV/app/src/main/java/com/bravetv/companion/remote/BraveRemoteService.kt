@@ -5,10 +5,11 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -39,6 +40,10 @@ class BraveRemoteService : AccessibilityService() {
         private val _serviceRunning = MutableStateFlow(false)
         val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
 
+        private val _lastError = MutableStateFlow<String?>(null)
+        val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+        private const val TAG = "BraveRemoteService"
         private const val TICK_MS = 16L
         private const val LONG_PRESS_OK_MS = 480L
         private const val ACCEL_RAMP_MS = 650f
@@ -46,7 +51,7 @@ class BraveRemoteService : AccessibilityService() {
         private const val STATUS_TOAST_MS = 1800L
     }
 
-    private lateinit var windowManager: WindowManager
+    private var windowManager: WindowManager? = null
     private var cursorView: CursorOverlayView? = null
     private var toolbarView: QuickToolbarOverlay? = null
 
@@ -138,26 +143,48 @@ class BraveRemoteService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        PrefsStore.init(this)
-        settings = PrefsStore.getSettings(this)
-        currentMode = settings.defaultControlMode
+        runCatching {
+            PrefsStore.init(this)
+            settings = PrefsStore.getSettings(this)
+            currentMode = settings.defaultControlMode
 
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        refreshScreenMetrics()
-        cursorX = screenWidth / 2f
-        cursorY = screenHeight / 2f
+            // Must use AccessibilityService's own WindowManager so TYPE_ACCESSIBILITY_OVERLAY token is valid
+            windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
 
-        setupOverlays()
-        _serviceRunning.value = true
-        evaluateForegroundApp()
+            refreshScreenMetrics()
+            cursorX = screenWidth / 2f
+            cursorY = screenHeight / 2f
+
+            _serviceRunning.value = true
+            _lastError.value = null
+
+            // Attach overlays slightly deferred so AccessibilityService window token is fully ready on Android 14+
+            handler.post {
+                runCatching {
+                    setupOverlays()
+                    evaluateForegroundApp()
+                }.onFailure { err ->
+                    Log.e(TAG, "Deferred overlay init error", err)
+                    _lastError.value = err.message
+                }
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "onServiceConnected error", err)
+            _lastError.value = err.message
+            _serviceRunning.value = true
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        ) {
-            evaluateForegroundApp(event.packageName?.toString())
+        runCatching {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+            ) {
+                evaluateForegroundApp(event.packageName?.toString())
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "onAccessibilityEvent error", err)
         }
     }
 
@@ -180,65 +207,86 @@ class BraveRemoteService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         heldDirectionKey = null
         okPressed = false
-        cursorView?.let { runCatching { windowManager.removeView(it) } }
-        toolbarView?.let { runCatching { windowManager.removeView(it) } }
+        cursorView?.let { runCatching { windowManager?.removeView(it) } }
+        toolbarView?.let { runCatching { windowManager?.removeView(it) } }
         cursorView = null
         toolbarView = null
     }
 
     private fun refreshScreenMetrics() {
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay?.getRealMetrics(dm)
-        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
-            screenWidth = dm.widthPixels
-            screenHeight = dm.heightPixels
+        runCatching {
+            val wm = windowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+                val bounds = wm.currentWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    screenWidth = bounds.width()
+                    screenHeight = bounds.height()
+                    return
+                }
+            }
+            val resDm = resources.displayMetrics
+            if (resDm.widthPixels > 0 && resDm.heightPixels > 0) {
+                screenWidth = resDm.widthPixels
+                screenHeight = resDm.heightPixels
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "refreshScreenMetrics fallback", err)
         }
     }
 
     private fun setupOverlays() {
-        val cursor = CursorOverlayView(this).apply {
-            cursorSize = settings.cursorSize
-            controlMode = currentMode
-            setCursorPosition(cursorX, cursorY)
-            hideImmediately()
-        }
-        val cursorParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-        }
-        runCatching {
-            windowManager.addView(cursor, cursorParams)
-            cursorView = cursor
+        val wm = windowManager ?: return
+        if (cursorView == null) {
+            val cursor = CursorOverlayView(this).apply {
+                cursorSize = settings.cursorSize
+                controlMode = currentMode
+                setCursorPosition(cursorX, cursorY)
+                hideImmediately()
+            }
+            val cursorParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+            runCatching {
+                wm.addView(cursor, cursorParams)
+                cursorView = cursor
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to attach cursor overlay", err)
+                _lastError.value = "游標圖層建立失敗: ${err.message}"
+            }
         }
 
-        val toolbar = QuickToolbarOverlay(this).apply {
-            visibility = View.GONE
-            setMode(currentMode)
-        }
-        val toolbarParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = (36 * resources.displayMetrics.density).toInt()
-        }
-        runCatching {
-            windowManager.addView(toolbar, toolbarParams)
-            toolbarView = toolbar
+        if (toolbarView == null) {
+            val toolbar = QuickToolbarOverlay(this).apply {
+                visibility = View.GONE
+                setMode(currentMode)
+            }
+            val toolbarParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = (36 * resources.displayMetrics.density).toInt()
+            }
+            runCatching {
+                wm.addView(toolbar, toolbarParams)
+                toolbarView = toolbar
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to attach toolbar overlay", err)
+            }
         }
     }
 
@@ -305,6 +353,12 @@ class BraveRemoteService : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        return runCatching {
+            handleIncomingKeyEvent(event)
+        }.getOrDefault(false)
+    }
+
+    private fun handleIncomingKeyEvent(event: KeyEvent): Boolean {
         if (!isBraveForeground) return false
 
         // Always yield D-pad to the TV on-screen keyboard when typing URLs or search text
